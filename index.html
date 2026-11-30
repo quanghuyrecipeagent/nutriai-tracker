@@ -811,8 +811,13 @@ function App({user,onLogout}) {
   const toKg=v=>weightUnit==='lbs'?Math.round(v/2.20462*10)/10:parseFloat(v);
   const unitLbl=weightUnit==='lbs'?'lbs':'kg';
 
+  // Anthropic retires models over time; when one is retired, requests fail with
+  // "API 404 ... model ... not found". Update this one line to the current model.
+  // claude-sonnet-4-5-20250929 was retired Nov 30 2026 → claude-sonnet-5-5.
+  // between_tools turns off up-front thinking so answers are fast and fit max_tokens.
+  const CLAUDE_MODEL='claude-sonnet-5-5';
   async function callClaude(messages,system){
-    const res=await fetch('/api/claude',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'claude-sonnet-4-5-20250929',max_tokens:1000,system,messages})});
+    const res=await fetch('/api/claude',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:CLAUDE_MODEL,max_tokens:2000,thinking:{type:'between_tools'},system,messages})});
     if(!res.ok){const t=await res.text();throw new Error('API '+res.status+': '+t.slice(0,100));}
     const data=await res.json();
     if(data.error)throw new Error(data.error.message||JSON.stringify(data.error));
