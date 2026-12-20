@@ -347,6 +347,64 @@ function bucketData(dates, entries, range) {
 
 // ── Constants ─────────────────────────────────────────────────
 const DEF_GOALS={calories:2000,protein:150,carbs:200,fat:65,weight:75,target_weight:70,body_fat:20,target_body_fat:15};
+
+// ---- calorie cycling (shared with GRAMS index.html) ----
+const CYCLE_TYPES=['low','moderate','high'];
+// Share of maintenance for each day type. Tuned so 5 low + 1 moderate + 1 high
+// lands ~18% under maintenance across the week (2450 → 1800 / 2000 / 3100).
+const CYCLE_MULT={low:0.735,moderate:0.816,high:1.265};
+const DEF_CYCLE={enabled:false,maintenance:null,pattern:['high','low','low','low','low','low','moderate'],targets:{low:{},moderate:{},high:{}}};
+const r5=n=>Math.round(n/5)*5, r50=n=>Math.round(n/50)*50;
+const num=v=>typeof v==='number'&&isFinite(v)&&v>0?v:null;
+function normCycle(c){
+  c=c&&typeof c==='object'?c:{};
+  const pattern=Array.isArray(c.pattern)&&c.pattern.length===7&&c.pattern.every(t=>CYCLE_TYPES.includes(t))?c.pattern.slice():DEF_CYCLE.pattern.slice();
+  const targets={};
+  CYCLE_TYPES.forEach(t=>{const s=(c.targets&&c.targets[t])||{};targets[t]={};['calories','protein','carbs','fat'].forEach(k=>{if(num(s[k]))targets[t][k]=s[k];});});
+  return {enabled:!!c.enabled,maintenance:num(c.maintenance),pattern,targets};
+}
+// Suggested calories + macros per day type. Custom values win; macros are
+// suggested from the day's calories (custom or suggested), keeping protein
+// grams steady every day, fat at the share of calories in the user's goals,
+// and carbs taking up the rest.
+function cycleTargets(cycle,goals){
+  const M=cycle.maintenance||goals.calories||2000;
+  const fatShare=goals.calories>0&&goals.fat>0?Math.min(0.5,Math.max(0.15,goals.fat*9/goals.calories)):0.3;
+  const protein=goals.protein>0?goals.protein:150;
+  const out={};
+  CYCLE_TYPES.forEach(t=>{
+    const c=cycle.targets[t]||{};
+    const sugCal=r50(M*CYCLE_MULT[t]);
+    const cal=c.calories||sugCal;
+    const sugP=r5(Math.min(protein,cal*0.5/4));
+    const p=c.protein||sugP;
+    const sugF=r5(cal*fatShare/9);
+    const f=c.fat||sugF;
+    const sugC=r5(Math.max(0,(cal-p*4-f*9)/4));
+    out[t]={calories:cal,protein:p,carbs:c.carbs||sugC,fat:f,
+      suggested:{calories:sugCal,protein:sugP,carbs:sugC,fat:sugF}};
+  });
+  return out;
+}
+function cycleDayType(cycle,dateStr){return cycle.pattern[new Date(dateStr+'T12:00:00').getDay()];}
+function goalsForDate(goals,cycle,dateStr){
+  if(!cycle||!cycle.enabled)return goals;
+  const t=cycleDayType(cycle,dateStr), v=cycleTargets(cycle,goals)[t];
+  return {...goals,calories:v.calories,protein:v.protein,carbs:v.carbs,fat:v.fat,dayType:t};
+}
+function cycleWeek(cycle,goals){
+  const v=cycleTargets(cycle,goals);
+  const total=cycle.pattern.reduce((a,t)=>a+v[t].calories,0);
+  const M=cycle.maintenance||goals.calories||2000;
+  const avg=total/7, diff=avg-M;
+  return {total,avg,diff,lbPerWeek:diff*7/3500};
+}
+// ---- end calorie cycling ----
+const CYCLE_LABEL={low:'Low',moderate:'Moderate',high:'High'};
+const CYCLE_COLOR={low:'#54b4e0',moderate:'#f0b429',high:'#ff6b1a'};
+const DAY_SHORT=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const WEEK_ORDER=[1,2,3,4,5,6,0]; // Mon → Sun
+function CyclePill(type){return h('span',{style:{fontSize:'10px',fontWeight:700,letterSpacing:'.04em',textTransform:'uppercase',padding:'2px 7px',borderRadius:'10px',border:'1px solid '+CYCLE_COLOR[type],color:CYCLE_COLOR[type],marginLeft:'6px',verticalAlign:'middle'}},CYCLE_LABEL[type]+' day');}
 const MICRO_GOALS={vitaminC:{label:'Vitamin C',unit:'mg',goal:90},vitaminD:{label:'Vitamin D',unit:'mcg',goal:15},calcium:{label:'Calcium',unit:'mg',goal:1000},iron:{label:'Iron',unit:'mg',goal:18},sodium:{label:'Sodium',unit:'mg',goal:2300},potassium:{label:'Potassium',unit:'mg',goal:4700},magnesium:{label:'Magnesium',unit:'mg',goal:420},zinc:{label:'Zinc',unit:'mg',goal:11}};
 const MICRO_COLORS={vitaminC:'#f0b429',vitaminD:'#ff6b1a',calcium:'#e08c3a',iron:'#c97a30',sodium:'#e03030',potassium:'#ff9950',magnesium:'#e07040',zinc:'#ffb347'};
 
@@ -656,10 +714,15 @@ function App({user,onLogout}) {
   // Navigation
   const [view,setView]=useState('today');
   // Settings
-  const [settings,setSettings]=useState({advancedMode:false,estimateMode:'ask',showMealBars:true});
+  const [settings,setSettings]=useState(()=>{let hyd=false;try{hyd=localStorage.getItem('grams_hydration_on')==='1';}catch(e){}return {advancedMode:false,estimateMode:'ask',showMealBars:true,showHydration:hyd};});
   // Data
   const [entries,setEntries]=useState({});
   const [goals,setGoals]=useState(DEF_GOALS);
+  // Calorie cycling: saved plan, the draft being edited on the Goals screen, selected days, status message
+  const [cycle,setCycle]=useState(()=>normCycle(null));
+  const [cycleDraft,setCycleDraft]=useState(()=>normCycle(null));
+  const [cycleSel,setCycleSel]=useState([]);
+  const [cycleMsg,setCycleMsg]=useState('');
   const [savedFoods,setSavedFoods]=useState([]);
   const [adviceHistory,setAdviceHistory]=useState([]);
   const [weekRange,setWeekRange]=useState('7d');
@@ -722,6 +785,10 @@ function App({user,onLogout}) {
       if(prof)setSettings(p=>({...p,advancedMode:prof.advanced_mode||false}));
       const {data:g}=await sb.from('goals').select('*').eq('user_id',user.id).single();
       if(g)setGoals({calories:g.calories,protein:g.protein,carbs:g.carbs,fat:g.fat,weight:g.weight,target_weight:g.target_weight,body_fat:g.body_fat,target_body_fat:g.target_body_fat});
+      // Calorie cycling plan: database copy if it exists, otherwise this device's copy
+      let cyc=null; try{cyc=JSON.parse(localStorage.getItem('grams_cycle_'+user.id)||'null');}catch(e){}
+      if(g&&g.calorie_cycle)cyc=g.calorie_cycle;
+      if(cyc){const n=normCycle(cyc);setCycle(n);setCycleDraft(n);}
       // Load 60 days of entries
       const since=new Date(); since.setDate(since.getDate()-366);
       const {data:fe}=await fetchAll(()=>sb.from('food_entries').select('*').eq('user_id',user.id).gte('eaten_date',localDate(since)).order('eaten_at',{ascending:true}).order('id',{ascending:true}));
@@ -1060,9 +1127,17 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     setGoals(updated);setGoalInput({});
     await sb.from('goals').upsert({user_id:user.id,...updated},{onConflict:'user_id'});
   }
+  async function saveCycle(next){
+    next=normCycle(next); setCycle(next); setCycleDraft(next);
+    try{localStorage.setItem('grams_cycle_'+user.id,JSON.stringify(next));}catch(e){}
+    const {error}=await sb.from('goals').upsert({user_id:user.id,...goals,calorie_cycle:next},{onConflict:'user_id'});
+    setCycleMsg(error?(/calorie_cycle/.test(error.message||'')?'Saved on this device. Run the one-time database step so it syncs to your other devices.':'Saved on this device. Sync failed: '+error.message):'Saved ✓');
+    setTimeout(()=>setCycleMsg(''),6000);
+  }
   async function updSetting(key,val){
     setSettings(p=>({...p,[key]:val}));
     if(key==='advancedMode')await sb.from('profiles').update({advanced_mode:val}).eq('id',user.id);
+    if(key==='showHydration'){try{localStorage.setItem('grams_hydration_on',val?'1':'0');}catch(e){}if(view==='hydration'&&!val)setView('today');}
   }
 
   async function getAdvice(){
@@ -1070,7 +1145,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     const days=last7Dates();
     const wd=days.map(d=>{const t=(entries[d]||[]).reduce((a,x)=>({cal:a.cal+(x.calories||0),p:a.p+(x.protein||0),c:a.c+(x.carbs||0),f:a.f+(x.fat||0)}),{cal:0,p:0,c:0,f:0});return `${d}: ${Math.round(t.cal)} kcal, ${Math.round(t.p)}g P, ${Math.round(t.c)}g C, ${Math.round(t.f)}g F`;}).join('\n');
     try{
-      const advice=await callClaude([{role:'user',content:`My week:\n${wd}\n\nGoals: ${goals.calories}kcal, ${goals.protein}g P, ${goals.carbs}g C, ${goals.fat}g F\nBody: ${goals.weight}kg→${goals.target_weight}kg, BF ${goals.body_fat}%→${goals.target_body_fat}%\n\nGive warm specific advice under 200 words with 3 concrete tips.`}],'You are a professional sports nutritionist.');
+      const advice=await callClaude([{role:'user',content:`My week:\n${wd}\n\n${cycle.enabled?'Calorie cycling targets: '+days.map(d=>{const t=goalsForDate(goals,cycle,d);return d+' '+t.dayType+' day '+t.calories+'kcal/'+t.protein+'g P/'+t.carbs+'g C/'+t.fat+'g F';}).join('; '):'Goals: '+goals.calories+'kcal, '+goals.protein+'g P, '+goals.carbs+'g C, '+goals.fat+'g F'}\nBody: ${goals.weight}kg→${goals.target_weight}kg, BF ${goals.body_fat}%→${goals.target_body_fat}%\n\nGive warm specific advice under 200 words with 3 concrete tips.`}],'You are a professional sports nutritionist.');
       setAiAdvice(advice);
       const {data:saved}=await sb.from('ai_advice').insert({user_id:user.id,advice,week_start:days[0]}).select().single();
       if(saved)setAdviceHistory(p=>[saved,...p].slice(0,10));
@@ -1087,7 +1162,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     const tod=todayStr();
     const todT=(entries[tod]||[]).reduce((a,x)=>({cal:a.cal+(x.calories||0),p:a.p+(x.protein||0),c:a.c+(x.carbs||0),f:a.f+(x.fat||0)}),{cal:0,p:0,c:0,f:0});
     const wk=last7Dates().reduce((acc,d)=>{(entries[d]||[]).forEach(x=>{acc.cal+=x.calories||0;acc.p+=x.protein||0;});return acc;},{cal:0,p:0});
-    const sys=`You are GRAMS, a direct nutrition AI. Answer in 2-4 sentences. Give clear yes/no answers.\nToday: ${Math.round(todT.cal)} kcal, ${Math.round(todT.p)}g P, ${Math.round(todT.c)}g C, ${Math.round(todT.f)}g F\nGoals: ${goals.calories} kcal, ${goals.protein}g P, ${goals.carbs}g C, ${goals.fat}g F\nWeek avg/day: ${Math.round(wk.cal/7)} kcal, ${Math.round(wk.p/7)}g P\nBody: ${goals.weight}kg→${goals.target_weight}kg, BF ${goals.body_fat}%→${goals.target_body_fat}%`;
+    const sys=`You are GRAMS, a direct nutrition AI. Answer in 2-4 sentences. Give clear yes/no answers.\nToday: ${Math.round(todT.cal)} kcal, ${Math.round(todT.p)}g P, ${Math.round(todT.c)}g C, ${Math.round(todT.f)}g F\nGoals today: ${todayGoals.calories} kcal, ${todayGoals.protein}g P, ${todayGoals.carbs}g C, ${todayGoals.fat}g F${todayGoals.dayType?` (calorie cycling: today is a ${todayGoals.dayType} day)`:''}\nWeek avg/day: ${Math.round(wk.cal/7)} kcal, ${Math.round(wk.p/7)}g P\nBody: ${goals.weight}kg→${goals.target_weight}kg, BF ${goals.body_fat}%→${goals.target_body_fat}%`;
     try{const reply=await callClaude([{role:'user',content:msg}],sys);setChatMsgs(p=>[...p,{role:'ai',text:reply}]);}
     catch(err){setChatMsgs(p=>[...p,{role:'ai',text:'Error: '+err.message}]);}
     setChatLoading(false);
@@ -1186,9 +1261,9 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
 
   // Start notifications on load if enabled
   useEffect(()=>{
-    if(hydrationSettings.notify_on&&notifyPermission==='granted')scheduleNotifications(hydrationSettings);
+    if(settings.showHydration&&hydrationSettings.notify_on&&notifyPermission==='granted')scheduleNotifications(hydrationSettings);
     return()=>clearNotifications();
-  },[hydrationSettings.notify_on,hydrationSettings.notify_min,notifyPermission]);
+  },[settings.showHydration,hydrationSettings.notify_on,hydrationSettings.notify_min,notifyPermission]);
   // ── Derived ──────────────────────────────────────────────────
   const tod=todayStr();
   const todayEntries=entries[tod]||[];
@@ -1204,7 +1279,9 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
   },{calories:0,protein:0,carbs:0,fat:0}),[entries]);
 
   const allEntries=Object.entries(entries).sort((a,b)=>b[0].localeCompare(a[0]));
-  const calColor=totals.calories>goals.calories?'#e03030':totals.calories>goals.calories*.9?'#f0b429':'#ff6b1a';
+  // Today's targets: the calorie-cycling day's targets when cycling is on, otherwise the daily goals
+  const todayGoals=goalsForDate(goals,cycle,todayStr());
+  const calColor=totals.calories>todayGoals.calories?'#e03030':totals.calories>todayGoals.calories*.9?'#f0b429':'#ff6b1a';
 
   if(!initDone)return h('div',{style:{height:'100vh',display:'flex',alignItems:'center',justifyContent:'center',flexDirection:'column',gap:'14px',background:'var(--bg)'}},
     h('div',{style:{fontFamily:'DM Serif Display,serif',fontSize:'26px',color:'var(--accent)'}},'GRAMS'),
@@ -1333,13 +1410,13 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     return h('div',null,
       h('h1',{className:'stitle'},"Today"),
       h('div',{className:'g2',style:{marginBottom:'12px'}},
-        h('div',{className:'card',style:{marginBottom:0}},
-          h('div',{className:'ctitle'},'Calories in'),
-          h('div',{style:{display:'flex',alignItems:'baseline',gap:'4px',marginBottom:'9px'}},h('span',{className:'snum',style:{color:calColor}},Math.round(totals.calories)),h('span',{className:'sunit'},'/ '+goals.calories+' kcal')),
-          h('div',{className:'pbar'},h('div',{className:'pfill',style:{width:Math.min(100,(totals.calories/goals.calories)*100)+'%',background:calColor}})),
-          h('div',{style:{marginTop:'6px',fontSize:'12px',color:'var(--text2)'}},goals.calories-totals.calories>0?Math.round(goals.calories-totals.calories)+' kcal left':Math.round(totals.calories-goals.calories)+' kcal over')
+        h('div',{className:'card',style:{marginBottom:0,gridColumn:settings.showHydration?undefined:'1 / -1'}},
+          h('div',{className:'ctitle'},'Calories in',todayGoals.dayType&&CyclePill(todayGoals.dayType)),
+          h('div',{style:{display:'flex',alignItems:'baseline',gap:'4px',marginBottom:'9px'}},h('span',{className:'snum',style:{color:calColor}},Math.round(totals.calories)),h('span',{className:'sunit'},'/ '+todayGoals.calories+' kcal')),
+          h('div',{className:'pbar'},h('div',{className:'pfill',style:{width:Math.min(100,(totals.calories/todayGoals.calories)*100)+'%',background:calColor}})),
+          h('div',{style:{marginTop:'6px',fontSize:'12px',color:'var(--text2)'}},todayGoals.calories-totals.calories>0?Math.round(todayGoals.calories-totals.calories)+' kcal left':Math.round(totals.calories-todayGoals.calories)+' kcal over')
         ),
-        h('div',{className:'card',style:{marginBottom:0,cursor:'pointer'},onClick:()=>setView('hydration')},
+        settings.showHydration&&h('div',{className:'card',style:{marginBottom:0,cursor:'pointer'},onClick:()=>setView('hydration')},
           h('div',{className:'ctitle'},'Hydration 💧'),
           h('div',{style:{display:'flex',alignItems:'baseline',gap:'4px',marginBottom:'9px'}},
             h('span',{className:'snum',style:{fontSize:'24px',color:hydPct>=100?'#54b4e0':hydPct>50?'var(--accent)':'var(--text2)'}},mlToDisplay(todayHydMl)),
@@ -1351,9 +1428,9 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
       ),
       h('div',{className:'card'},
         h('div',{className:'ctitle'},'Macros'),
-        h(MacroBar,{label:'Protein',current:totals.protein,goal:goals.protein,color:'#ff6b1a'}),
-        h(MacroBar,{label:'Carbs',current:totals.carbs,goal:goals.carbs,color:'#f0b429'}),
-        h(MacroBar,{label:'Fat',current:totals.fat,goal:goals.fat,color:'#e08c3a'}),
+        h(MacroBar,{label:'Protein',current:totals.protein,goal:todayGoals.protein,color:'#ff6b1a'}),
+        h(MacroBar,{label:'Carbs',current:totals.carbs,goal:todayGoals.carbs,color:'#f0b429'}),
+        h(MacroBar,{label:'Fat',current:totals.fat,goal:todayGoals.fat,color:'#e08c3a'}),
         totals.fiber>0&&h(MacroBar,{label:'Fiber',current:totals.fiber,goal:30,color:'#c97a30'})
       ),
       h('div',{className:'card',style:{marginBottom:0}},h('div',{className:'ctitle'},'Split'),h(PieChart,{protein:totals.protein,carbs:totals.carbs,fat:totals.fat})),
@@ -1368,7 +1445,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     );
   }
   function ViewWeek(){
-    const RANGES=[{id:'7d',label:'Week'},{id:'2w',label:'2 Wks'},{id:'1m',label:'Month'},{id:'3m',label:'3 Mo'},{id:'6m',label:'6 Mo'},{id:'1y',label:'Year'}];
+    const RANGES=[{id:'7d',label:'Week'},{id:'2w',label:'2 Wks'}];
     const days=getRangeDates(weekRange);
     const buckets=bucketData(days,entries,weekRange);
     const tod=todayStr();
@@ -1381,9 +1458,15 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
 
     // Only count days that have at least one entry (for realistic averages)
     const activeDays=days.filter(d=>(entries[d]||[]).length>0).length||1;
+    // With calorie cycling, the goal to compare against is the average of each logged day's own target
+    const loggedDays=days.filter(d=>(entries[d]||[]).length>0);
+    const avgGoal=k=>!cycle.enabled||!loggedDays.length?goals[k]:Math.round(loggedDays.reduce((a,d)=>a+goalsForDate(goals,cycle,d)[k],0)/loggedDays.length);
     const totalDays=days.length;
 
-    const maxCal=Math.max(...buckets.map(b=>b.cal),1);
+    const cyc=cycle.enabled&&(weekRange==='7d'||weekRange==='2w');
+    const dayGoal=b=>goalsForDate(goals,cycle,b.date);
+    // with cycling, leave headroom above the tallest bar or target for its label
+    const maxCal=Math.max(...buckets.map(b=>b.cal),...(cyc?buckets.map(b=>dayGoal(b).calories):[]),1)*(cyc?1.15:1);
     const chartHeight=80;
     // Bar width based on number of buckets
     const barW=weekRange==='7d'?36:weekRange==='2w'?26:weekRange==='1m'?14:22;
@@ -1407,16 +1490,26 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
       h('div',{className:'card'},
         h('div',{className:'ctitle'},'Calories per '+(weekRange==='7d'||weekRange==='2w'||weekRange==='1m'?'day':'week')),
         h('div',{className:'chart-scroll'},
-          h('div',{className:'bar-chart',style:{height:(chartHeight+20)+'px',alignItems:'flex-end',gap:weekRange==='7d'?'4px':'2px',paddingBottom:'18px',position:'relative',minWidth:weekRange==='7d'?'100%':(buckets.length*barW+20)+'px'}},
+          h('div',{className:'bar-chart',style:{height:(chartHeight+20+(cyc?26:0))+'px',alignItems:'flex-end',gap:weekRange==='7d'?'4px':'2px',paddingBottom:'18px',position:'relative',minWidth:weekRange==='7d'?'100%':(buckets.length*barW+20)+'px'}},
             buckets.map((b,i)=>{
               const ht=b.cal>0?Math.max(4,Math.round((b.cal/maxCal)*chartHeight)):2;
               const isToday=b.date===tod;
               return h('div',{key:i,className:'bc',style:{width:barW+'px',flexShrink:0}},
-                b.cal>0&&h('div',{style:{fontSize:'8px',color:'var(--text2)',marginBottom:'2px',textAlign:'center'}},
+                !cyc&&b.cal>0&&h('div',{style:{fontSize:'8px',color:'var(--text2)',marginBottom:'2px',textAlign:'center'}},
                   weekRange==='7d'||weekRange==='1m'?Math.round(b.cal):Math.round(b.cal/b.days)+'/d'
                 ),
-                h('div',{className:'bcbar',style:{width:'100%',height:ht+'px',background:isToday?'#ff6b1a':b.cal>0?'rgba(255,107,26,.5)':'rgba(255,107,26,.1)',borderRadius:'3px 3px 0 0'}}),
-                h('div',{className:'bclbl'},b.label)
+                cyc?(()=>{
+                  // bar plus a tick at that day's cycling target
+                  const g=dayGoal(b), gh=Math.round((g.calories/maxCal)*chartHeight);
+                  const val=Math.round(b.cal);
+                  return h('div',{title:Math.round(b.cal)+' kcal · '+CYCLE_LABEL[g.dayType]+' day target '+g.calories+' kcal',style:{position:'relative',width:'100%',height:chartHeight+'px'}},
+                    h('div',{className:'bcbar',style:{position:'absolute',left:0,right:0,bottom:0,height:ht+'px',background:isToday?'#ff6b1a':b.cal>0?'rgba(255,107,26,.5)':'rgba(255,107,26,.1)',borderRadius:'3px 3px 0 0'}}),
+                    h('div',{style:{position:'absolute',left:'-2px',right:'-2px',bottom:gh+'px',height:'2px',borderRadius:'1px',background:CYCLE_COLOR[g.dayType]}}),
+                    b.cal>0&&h('div',{style:{position:'absolute',left:'-6px',right:'-6px',bottom:(gh>=ht-2&&gh-ht<12?gh+4:ht+3)+'px',fontSize:'8px',color:'var(--text2)',textAlign:'center',lineHeight:1}},val)
+                  );
+                })():h('div',{className:'bcbar',style:{width:'100%',height:ht+'px',background:isToday?'#ff6b1a':b.cal>0?'rgba(255,107,26,.5)':'rgba(255,107,26,.1)',borderRadius:'3px 3px 0 0'}}),
+                h('div',{className:'bclbl'},b.label),
+                cyc&&h('div',{style:{fontSize:'8px',fontWeight:700,color:CYCLE_COLOR[dayGoal(b).dayType],lineHeight:1}},CYCLE_LABEL[dayGoal(b).dayType][0])
               );
             })
           )
@@ -1467,8 +1560,8 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
 
       // Goal comparison
       h('div',{className:'card',style:{marginBottom:'12px'}},
-        h('div',{className:'ctitle'},'vs. your daily goals'),
-        [['Calories',Math.round(rangeTotals.calories/activeDays),goals.calories,'kcal','#ff6b1a'],['Protein',Math.round(rangeTotals.protein/activeDays),goals.protein,'g','#ff6b1a'],['Carbs',Math.round(rangeTotals.carbs/activeDays),goals.carbs,'g','#f0b429'],['Fat',Math.round(rangeTotals.fat/activeDays),goals.fat,'g','#e08c3a']].map(([n,avg,goal,unit,c])=>{
+        h('div',{className:'ctitle'},cycle.enabled?'vs. your cycling targets':'vs. your daily goals'),
+        [['Calories',Math.round(rangeTotals.calories/activeDays),avgGoal('calories'),'kcal','#ff6b1a'],['Protein',Math.round(rangeTotals.protein/activeDays),avgGoal('protein'),'g','#ff6b1a'],['Carbs',Math.round(rangeTotals.carbs/activeDays),avgGoal('carbs'),'g','#f0b429'],['Fat',Math.round(rangeTotals.fat/activeDays),avgGoal('fat'),'g','#e08c3a']].map(([n,avg,goal,unit,c])=>{
           const pct=goal>0?Math.min(120,(avg/goal)*100):0;
           const over=avg>goal&&goal>0;
           return h('div',{key:n,className:'mrow'},
@@ -1517,6 +1610,77 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     );
   }
 
+  // ── Calorie cycling card (Goals screen) ──────────────────────
+  function CycleCard(){
+    const d=cycleDraft, tg=cycleTargets(d,goals), wk=cycleWeek(d,goals);
+    const M=d.maintenance||goals.calories;
+    const counts={low:0,moderate:0,high:0}; d.pattern.forEach(t=>counts[t]++);
+    const dirty=JSON.stringify(d)!==JSON.stringify(cycle);
+    const fatPct=goals.calories>0&&goals.fat>0?Math.round(Math.min(0.5,Math.max(0.15,goals.fat*9/goals.calories))*100):30;
+    const setTarget=(t,k,v)=>setCycleDraft(p=>{const n={...p,targets:{...p.targets,[t]:{...p.targets[t]}}};const x=parseFloat(v);if(v===''||isNaN(x)||x<=0)delete n.targets[t][k];else n.targets[t][k]=x;return n;});
+    const setType=t=>{setCycleDraft(p=>{const pat=p.pattern.slice();cycleSel.forEach(i=>{pat[i]=t;});return {...p,pattern:pat};});setCycleSel([]);};
+    const toggleDay=i=>setCycleSel(s=>s.includes(i)?s.filter(x=>x!==i):[...s,i]);
+    const chipBtn=(label,onClick,extra)=>h('button',{onClick,style:Object.assign({padding:'5px 10px',borderRadius:'14px',fontSize:'11px',fontWeight:600,cursor:'pointer',background:'transparent',border:'1px solid var(--border2)',color:'var(--text2)'},extra||{})},label);
+    const toggle=h('div',{className:'tog-row'},
+      h('div',null,h('div',{className:'toglbl'},'Calorie cycling'),h('div',{className:'togdesc'},'Low, moderate and high days instead of one daily target')),
+      h('div',{className:'tog'+(cycle.enabled?' on':''),onClick:()=>saveCycle({...cycleDraft,enabled:!cycle.enabled})}));
+    const msg=cycleMsg&&h('div',{style:{marginTop:'8px',fontSize:'12px',color:cycleMsg.startsWith('Saved ✓')?'#7fc28f':'var(--text2)'}},cycleMsg);
+    if(!cycle.enabled)return h('div',{className:'card'},h('div',{className:'ctitle'},'Calorie cycling'),toggle,msg);
+    const lowest=Math.min(...d.pattern.map(t=>tg[t].calories));
+    return h('div',{className:'card'},
+      h('div',{className:'ctitle'},'Calorie cycling'),
+      toggle,
+      // maintenance
+      h('div',{className:'grow',style:{marginTop:'12px'}},
+        h('label',null,'Maintenance calories (kcal)'),
+        h('input',{type:'number',inputMode:'numeric',placeholder:String(goals.calories),value:d.maintenance!=null?d.maintenance:'',onChange:e=>{const x=parseFloat(e.target.value);setCycleDraft(p=>({...p,maintenance:isNaN(x)||x<=0?null:x}));}}),
+        !d.maintenance&&h('div',{style:{fontSize:'11px',color:'var(--text3)'}},'Using your daily calorie goal ('+goals.calories+') until you enter your maintenance.')
+      ),
+      // week pattern
+      h('div',{style:{fontSize:'12px',color:'var(--text3)',margin:'6px 0 6px'}},'Your week — tap days, then pick a type'),
+      h('div',{style:{display:'grid',gridTemplateColumns:'repeat(7,1fr)',gap:'4px'}},
+        WEEK_ORDER.map(i=>{const t=d.pattern[i],sel=cycleSel.includes(i);
+          return h('button',{key:i,onClick:()=>toggleDay(i),'aria-pressed':sel,style:{padding:'7px 0 6px',borderRadius:'8px',cursor:'pointer',textAlign:'center',background:sel?'var(--surface3)':'var(--surface2)',border:'1px solid '+(sel?'var(--accent)':'var(--border)'),color:'var(--text)'}},
+            h('div',{style:{fontSize:'11px',fontWeight:600}},DAY_SHORT[i]),
+            h('div',{style:{fontSize:'10px',fontWeight:700,color:CYCLE_COLOR[t],margin:'2px 0'}},CYCLE_LABEL[t]),
+            h('div',{style:{fontSize:'10px',color:'var(--text2)'}},tg[t].calories));
+        })),
+      h('div',{style:{display:'flex',flexWrap:'wrap',gap:'6px',alignItems:'center',marginTop:'8px'}},
+        chipBtn('Mon–Fri',()=>setCycleSel([1,2,3,4,5])),
+        chipBtn('Sat–Sun',()=>setCycleSel([6,0])),
+        cycleSel.length>0&&chipBtn('Clear',()=>setCycleSel([])),
+        h('span',{style:{flex:1}}),
+        h('span',{style:{fontSize:'11px',color:'var(--text3)'}},cycleSel.length?'Set '+cycleSel.length+' to:':'Set to:'),
+        CYCLE_TYPES.map(t=>chipBtn(CYCLE_LABEL[t],()=>setType(t),{color:CYCLE_COLOR[t],borderColor:CYCLE_COLOR[t],opacity:cycleSel.length?1:.4,pointerEvents:cycleSel.length?'auto':'none'}))
+      ),
+      // per-type targets
+      h('div',{style:{fontSize:'11px',color:'var(--text3)',margin:'14px 0 4px',lineHeight:1.5}},'Gray numbers are suggestions — type over any of them. Protein stays at your goal every day, fat keeps your usual share ('+fatPct+'% of calories), carbs take the rest.'),
+      CYCLE_TYPES.map(t=>{const v=tg[t],c=d.targets[t]||{};const custom=Object.keys(c).length>0;
+        return h('div',{key:t,style:{borderTop:'1px solid var(--border)',paddingTop:'10px',marginTop:'8px'}},
+          h('div',{style:{display:'flex',alignItems:'baseline',gap:'8px',marginBottom:'6px'}},
+            h('span',{style:{fontSize:'13px',fontWeight:700,color:CYCLE_COLOR[t]}},CYCLE_LABEL[t]+' day'),
+            h('span',{style:{fontSize:'11px',color:'var(--text3)'}},counts[t]+'× a week · suggested '+Math.round(CYCLE_MULT[t]*100)+'% of maintenance'),
+            custom&&h('button',{onClick:()=>setCycleDraft(p=>({...p,targets:{...p.targets,[t]:{}}})),style:{marginLeft:'auto',background:'none',border:'none',color:'var(--accent)',fontSize:'11px',cursor:'pointer'}},'Use suggestions')),
+          h('div',{style:{display:'grid',gridTemplateColumns:'1.3fr 1fr 1fr 1fr',gap:'6px'}},
+            [['calories','kcal'],['protein','Protein g'],['carbs','Carbs g'],['fat','Fat g']].map(([k,lbl])=>
+              h('div',{key:k,className:'grow',style:{marginBottom:0}},h('label',null,lbl),
+                h('input',{type:'number',inputMode:'numeric',placeholder:String(v.suggested[k]),value:c[k]!=null?c[k]:'',onChange:e=>setTarget(t,k,e.target.value)}))))
+        );
+      }),
+      // weekly math
+      h('div',{style:{marginTop:'14px',padding:'10px 12px',borderRadius:'var(--radius-sm)',background:'var(--surface2)',fontSize:'12px',color:'var(--text2)',lineHeight:1.6}},
+        h('div',null,'Week: ',h('b',{style:{color:'var(--text)'}},Math.round(wk.total).toLocaleString()+' kcal'),' · avg '+Math.round(wk.avg).toLocaleString()+'/day'),
+        h('div',null,Math.abs(Math.round(wk.diff))<25?'About even with maintenance':(Math.round(Math.abs(wk.diff))+' kcal/day '+(wk.diff<0?'under':'over')+' maintenance ('+Math.round(M).toLocaleString()+')'+' · roughly '+Math.abs(wk.lbPerWeek).toFixed(1)+' lb/week '+(wk.diff<0?'loss':'gain'))),
+        lowest<1200&&h('div',{style:{color:'#f0b429',marginTop:'4px'}},'⚠ Your lowest day is under 1,200 kcal. Very low days are hard to sustain; consider checking with a professional.')
+      ),
+      h('div',{style:{display:'flex',gap:'8px',alignItems:'center',marginTop:'12px'}},
+        h('button',{className:'savebtn',onClick:()=>saveCycle(cycleDraft),disabled:!dirty,style:{opacity:dirty?1:.5}},dirty?'Save cycling plan':'Saved'),
+        dirty&&h('button',{onClick:()=>{setCycleDraft(cycle);setCycleSel([]);},style:{background:'none',border:'none',color:'var(--text3)',fontSize:'12px',cursor:'pointer'}},'Discard changes')
+      ),
+      msg
+    );
+  }
+
   function ViewGoals(){
     return h('div',null,
       h('h1',{className:'stitle'},'Goals'),
@@ -1535,14 +1699,16 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
         )
       ),
       h('div',{className:'card'},
-        h('div',{className:'ctitle'},'Daily macro targets'),
+        h('div',{className:'ctitle'},cycle.enabled?'Base targets':'Daily macro targets'),
+        cycle.enabled&&h('div',{style:{fontSize:'11px',color:'var(--text3)',marginBottom:'10px',lineHeight:1.5}},'Calorie cycling is on, so each day uses its cycling target. These set your protein and fat preference for the suggestions, and come back if you turn cycling off.'),
         h('div',{className:'g2',style:{gap:'9px'}},
           [['calories','Calories (kcal)'],['protein','Protein (g)'],['carbs','Carbs (g)'],['fat','Fat (g)']].map(([k,lbl])=>
             h('div',{key:k,className:'grow',style:{marginBottom:0}},h('label',null,lbl),h('input',{type:'number',placeholder:String(goals[k]),value:goalInput[k]!==undefined?goalInput[k]:'',onChange:e=>setGoalInput(p=>({...p,[k]:e.target.value}))}))
           )
         ),
         h('div',{style:{marginTop:'12px'}},h('button',{className:'savebtn',onClick:saveGoals},'Save goals'))
-      )
+      ),
+      CycleCard()
     );
   }
 
@@ -1602,6 +1768,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
       h('div',{className:'card'},
         h('div',{className:'ctitle'},'Tracking'),
         h('div',{className:'tog-row'},h('div',null,h('div',{className:'toglbl'},'Advanced mode'),h('div',{className:'togdesc'},'Track vitamins & minerals')),h('div',{className:'tog'+(settings.advancedMode?' on':''),onClick:()=>updSetting('advancedMode',!settings.advancedMode)})),
+        h('div',{className:'tog-row'},h('div',null,h('div',{className:'toglbl'},'Hydration tracking'),h('div',{className:'togdesc'},'Water log, daily water goal and drink reminders')),h('div',{className:'tog'+(settings.showHydration?' on':''),onClick:()=>updSetting('showHydration',!settings.showHydration)})),
         h('div',{className:'tog-row'},h('div',null,h('div',{className:'toglbl'},'Meal macro bars'),h('div',{className:'togdesc'},'Colour bar on each log entry')),h('div',{className:'tog'+(settings.showMealBars?' on':''),onClick:()=>updSetting('showMealBars',!settings.showMealBars)}))
       ),
       h('div',{className:'card'},
@@ -1857,7 +2024,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
 
 
   const VIEWS={today:ViewToday,week:ViewWeek,chat:ViewChat,goals:ViewGoals,history:ViewHistory,hydration:ViewHydration,advice:ViewAdvice,settings:ViewSettings};
-  const CurrentView=VIEWS[view]||ViewToday;
+  const CurrentView=(view==='hydration'&&!settings.showHydration)?ViewToday:(VIEWS[view]||ViewToday);
 
   return h('div',{className:'app'},
 
@@ -1903,7 +2070,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
     // Header
     h('header',{className:'header'},
       h('div',{className:'logo'},'GRAMS'),
-      h('nav',{className:'desk-nav'},['today','week','chat','goals','history','hydration','advice','settings'].map(v=>h('button',{key:v,className:'nb'+(view===v?' on':''),onClick:()=>setView(v)},v==='hydration'?'💧 Hydration':v.charAt(0).toUpperCase()+v.slice(1)))),
+      h('nav',{className:'desk-nav'},['today','week','chat','goals','history','hydration','advice','settings'].filter(v=>v!=='hydration'||settings.showHydration).map(v=>h('button',{key:v,className:'nb'+(view===v?' on':''),onClick:()=>setView(v)},v==='hydration'?'💧 Hydration':v.charAt(0).toUpperCase()+v.slice(1)))),
       h('div',{style:{display:'flex',alignItems:'center',gap:'6px'}},
         syncing&&h('div',{className:'syncing'},h('div',{className:'spin-sm'}),'Syncing'),
         h('div',{style:{fontSize:'11px',color:'var(--text3)',padding:'3px 7px'}},user.email?.split('@')[0])
@@ -1918,7 +2085,7 @@ under=conservative, avg=standard, over=generous. All numbers, never null.`;
 
     // Mobile nav
     h('nav',{className:'mob-nav'},
-      [{id:'today',ico:'🍽',lbl:'Today'},{id:'week',ico:'📊',lbl:'Week'},{id:'chat',ico:'💬',lbl:'Chat'},{id:'goals',ico:'🎯',lbl:'Goals'},{id:'hydration',ico:'💧',lbl:'Water'},{id:'settings',ico:'⚙️',lbl:'More'}].map(t=>
+      [{id:'today',ico:'🍽',lbl:'Today'},{id:'week',ico:'📊',lbl:'Week'},{id:'chat',ico:'💬',lbl:'Chat'},{id:'goals',ico:'🎯',lbl:'Goals'},{id:'hydration',ico:'💧',lbl:'Water'},{id:'settings',ico:'⚙️',lbl:'More'}].filter(t=>t.id!=='hydration'||settings.showHydration).map(t=>
         h('button',{key:t.id,className:'mnbtn'+(view===t.id?' on':''),onClick:()=>setView(t.id)},h('span',{className:'mnico'},t.ico),t.lbl)
       )
     )
